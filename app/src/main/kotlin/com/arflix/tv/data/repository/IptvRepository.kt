@@ -816,6 +816,8 @@ class IptvRepository @Inject constructor(
             }, "VodWarmWork").apply { isDaemon = true }
         }.asCoroutineDispatcher()
     }
+    /** Prevents concurrent full-catalog downloads when savePlaylists, Settings and Home all trigger warm. */
+    private val vodWarmInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     /**
      * "<guide url>|<channel id>" -> until when a complete parse of that guide file is known
      * not to have programmes for the channel. Scrolling a big list asks for every new window
@@ -2010,6 +2012,13 @@ class IptvRepository @Inject constructor(
         }
         invalidateCache()
         invalidationBus.markDirty(CloudSyncScope.IPTV, profileManager.getProfileIdSync(), "save iptv playlists")
+        // Prefetch VOD + series catalogs as soon as the playlist list changes so
+        // title lookup hits local disk/memory instead of waiting for the first
+        // Details open (or the delayed Home/TV warm). Background-only; does not
+        // block settings UI. Safe if warm is already running elsewhere.
+        iptvCacheScope.launch {
+            runCatching { warmVodCachesIfPossible() }
+        }
     }
 
     suspend fun saveStalkerConfig(portalUrl: String, macAddress: String) {
@@ -2112,6 +2121,10 @@ class IptvRepository @Inject constructor(
         }
         invalidateCache()
         invalidationBus.markDirty(CloudSyncScope.IPTV, profileManager.getProfileIdSync(), "save stalker portals")
+        // Warm Stalker session handshake (and any Xtream VOD still configured).
+        iptvCacheScope.launch {
+            runCatching { warmVodCachesIfPossible() }
+        }
     }
 
     /**
@@ -8453,27 +8466,34 @@ class IptvRepository @Inject constructor(
         // provider (50k titles took ~60 s of a core on a TCL Android 14 TV) while the user
         // is already browsing the TV page. It is a head start only, so it gets the CPU the
         // UI leaves over.
-        withContext(vodWarmDispatcher) {
-            if (!isVodSearchEnabled()) return@withContext
-            val config = observeConfig().first()
-            (activeStalkerVodPortals(config) + activeStalkerSeriesPortals(config))
-                .distinctBy { it.id }
-                .forEach { portal ->
-                    runCatching { getOrCreateStalkerApi(portal) }
+        // Single-flight: savePlaylists, Settings refresh and Home startup can all call this;
+        // one in-flight warm is enough (second caller is a no-op).
+        if (!vodWarmInFlight.compareAndSet(false, true)) return
+        try {
+            withContext(vodWarmDispatcher) {
+                if (!isVodSearchEnabled()) return@withContext
+                val config = observeConfig().first()
+                (activeStalkerVodPortals(config) + activeStalkerSeriesPortals(config))
+                    .distinctBy { it.id }
+                    .forEach { portal ->
+                        runCatching { getOrCreateStalkerApi(portal) }
+                    }
+                xtreamCredentialsForVodImport(config).forEach { creds ->
+                    runCatching {
+                        loadXtreamVodStreams(creds)
+                    }
                 }
-            xtreamCredentialsForVodImport(config).forEach { creds ->
-                runCatching {
-                    loadXtreamVodStreams(creds)
+                xtreamCredentialsForSeriesImport(config).forEach { creds ->
+                    runCatching {
+                        loadXtreamSeriesList(creds)
+                        val activeProfileId = runCatching { profileManager.getProfileIdSync() }.getOrDefault("default")
+                        val providerKey = "$activeProfileId|${xtreamCacheKey(creds)}"
+                        seriesResolver.refreshCatalog(providerKey, creds)
+                    }
                 }
             }
-            xtreamCredentialsForSeriesImport(config).forEach { creds ->
-                runCatching {
-                    loadXtreamSeriesList(creds)
-                    val activeProfileId = runCatching { profileManager.getProfileIdSync() }.getOrDefault("default")
-                    val providerKey = "$activeProfileId|${xtreamCacheKey(creds)}"
-                    seriesResolver.refreshCatalog(providerKey, creds)
-                }
-            }
+        } finally {
+            vodWarmInFlight.set(false)
         }
     }
 
